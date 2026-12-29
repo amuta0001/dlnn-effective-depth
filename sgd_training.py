@@ -54,7 +54,7 @@ class LinearNetwork:
         torch.bmm(self.first, x, out=y[0])
         for i, w in enumerate(self.layers):
             torch.bmm(w, y[i], out=y[i + 1])
-        return torch.bmm(self.last, y[-1]) - 1
+        return torch.bmm(self.last, y[-1]) - x[:, :1]
 
     def step(self, x):
         residual = self.residual(x)
@@ -94,15 +94,17 @@ def small_initial(L, h, device):
 
 
 def epoch_stream(n, epochs=EPOCHS):
-    """Data for one sample size, with rows indexed by replicate."""
+    """Draw independent standard normal pairs, then reshuffle whole examples."""
     rng = np.random.default_rng([SEED, 1])
-    first = rng.integers(0, 2, (n, RUNS), dtype=np.int8).T * 2 - 1
-    stream = np.empty((RUNS, epochs[-1], n), dtype=np.int8)
+    first = rng.standard_normal((n, RUNS, 2)).transpose(1, 0, 2)
+    stream = np.empty((RUNS, epochs[-1], n, 2))
     stream[:, 0] = first
     shuffle = np.random.default_rng([SEED, 3, n])
+    indices = np.broadcast_to(np.arange(n), (RUNS, n))
     for epoch in range(1, epochs[-1]):
-        shuffle.permuted(first, axis=1, out=stream[:, epoch])
-    return stream.reshape(RUNS, -1)
+        order = shuffle.permuted(indices, axis=1)
+        stream[:, epoch] = np.take_along_axis(first, order[..., None], axis=1)
+    return stream.reshape(RUNS, -1, 2)
 
 
 # Forward and backward passes for small and implicit linear networks.
@@ -162,8 +164,8 @@ def reveal(matrix, x, src, dst, direction, state, std, rng, match_one_pass=False
 
 
 @njit
-def forward(weights, y, sign, dims, state, rng, match_one_pass=False):
-    y[0, 0], y[0, 1] = 1., sign
+def forward(weights, y, x1, x2, dims, state, rng, match_one_pass=False):
+    y[0, 0], y[0, 1] = x1, x2
     for layer in range(len(weights)):
         matrix = weights[layer]
         if state is not None:
@@ -175,7 +177,7 @@ def forward(weights, y, sign, dims, state, rng, match_one_pass=False):
             for j in range(dims[layer]):
                 value += matrix[i, j] * y[layer, j]
             y[layer + 1, i] = value
-    return y[-1, 0] - 1.
+    return y[-1, 0] - x1
 
 
 @njit
@@ -211,17 +213,16 @@ def basis_capacities(L, h):
 # Training and convergence checks.
 
 @njit
-def simulate_epochs(weights, dims, signs, rate, state, rng, epochs=EPOCHS):
-    """Follow one trajectory. Only residuals on represented signs can stop training."""
-    n = len(signs) // epochs[-1]
-    plus = np.max(signs[:n]) == 1
-    minus = np.min(signs[:n]) == -1
+def simulate_epochs(weights, dims, inputs, rate, state, rng, epochs=EPOCHS):
+    """Follow one trajectory and check convergence in two orthogonal directions."""
+    n = len(inputs) // epochs[-1]
     y = np.zeros((len(dims), weights.shape[-1]))
     delta = np.zeros_like(y)
     result = np.full(2 + len(epochs), np.inf)  # updates, status, risk at each checkpoint
     checkpoint = 0
-    for step in range(1, len(signs) + 1):
-        error = forward(weights, y, signs[step-1], dims, state, rng, True)
+    for step in range(1, len(inputs) + 1):
+        x1, x2 = inputs[step - 1]
+        error = forward(weights, y, x1, x2, dims, state, rng, True)
         if error is None:
             return None
         if not np.isfinite(error) or abs(error) > 1e50:
@@ -232,13 +233,13 @@ def simulate_epochs(weights, dims, signs, rate, state, rng, epochs=EPOCHS):
             return None
 
         record = step == n * epochs[checkpoint]
-        # Query both signs in the same order as the earlier implicit experiment.
+        # The two fixed probes give exact risk for any input with E[XX^T] = I.
         query = state is not None and step < n and step in ONE_PASS_GRID
         if record or query or (step > n and step % 16 == 0):
-            a = forward(weights, y, 1, dims, state, rng, True)
+            a = forward(weights, y, 1., 1., dims, state, rng, True)
             if a is None:
                 return None
-            b = forward(weights, y, -1, dims, state, rng, True)
+            b = forward(weights, y, 1., -1., dims, state, rng, True)
             if b is None:
                 return None
             a, b = a ** 2, b ** 2
@@ -246,14 +247,14 @@ def simulate_epochs(weights, dims, signs, rate, state, rng, epochs=EPOCHS):
             if not np.isfinite(risk) or risk > 1e100:
                 result[0], result[1] = step, 2
                 return result
-            if (not plus or a < TOL) and (not minus or b < TOL):
+            if a < TOL and b < TOL:
                 result[0], result[1] = step, 1
                 result[2 + checkpoint:] = risk
                 return result
             if record:
                 result[2 + checkpoint] = risk
                 checkpoint += 1
-    result[0], result[1] = len(signs), 0
+    result[0], result[1] = len(inputs), 0
     return result
 
 
@@ -269,7 +270,7 @@ def small_epochs(initial, stream, rate, epochs=EPOCHS):
 
 
 @njit(nogil=True)
-def implicit_epochs(L, h, signs, rate, capacity, rng, epochs=EPOCHS):
+def implicit_epochs(L, h, inputs, rate, capacity, rng, epochs=EPOCHS):
     widths = np.full(L + 1, h)
     widths[0], widths[-1] = 2, 1
     dims = np.zeros(L + 1, dtype=np.int64)
@@ -278,18 +279,16 @@ def implicit_epochs(L, h, signs, rate, capacity, rng, epochs=EPOCHS):
     basis = np.zeros((2, L + 1, capacity, capacity))
     used = np.zeros((2, L + 1), dtype=np.int64)
     state = widths, dims, basis, used, np.empty(capacity), np.empty(capacity)
-    return simulate_epochs(weights, dims, signs, rate, state, rng, epochs)
+    return simulate_epochs(weights, dims, inputs, rate, state, rng, epochs)
 
 
 def wide_epochs(L, h, stream, pool, epochs=EPOCHS, previous=None):
     def run(j):
-        # A completed first pass on a shorter prefix is identical on a longer
-        # one when both signs were present and that prefix is a query point.
+        # Reuse only stops on a shared prefix with identical query points.
         if previous is not None:
             n0, values = previous
             if (n0 < stream.shape[1] // epochs[-1] and n0 in ONE_PASS_GRID
-                    and values[j, 1] != 0 and values[j, 0] <= n0
-                    and np.any(stream[j, :n0] != stream[j, 0])):
+                    and values[j, 1] != 0 and values[j, 0] <= n0):
                 return values[j]
         for capacity in basis_capacities(L, h):
             rng = np.random.default_rng(SEED + L * 198987 + h * 15354321 + j)
@@ -304,7 +303,7 @@ def table(rule, L, n, values, epochs=EPOCHS):
         rule=rule, L=L, h=width(L, rule), n=n, rep=np.arange(RUNS),
         updates=values[:, 0].astype(int), status=values[:, 1].astype(int),
         **{f"risk_{e}": values[:, i+2] for i, e in enumerate(epochs)},
-        seed=SEED, lr_scale=LR_SCALE,
+        seed=SEED, lr_scale=LR_SCALE, input_distribution="standard_normal",
     ))
 
 
@@ -348,17 +347,13 @@ def cpu_trials(depths, sizes, device, workers, epochs=EPOCHS):
 def dense_epochs(L, h, stream, device, epochs=EPOCHS, previous=None):
     """Batched SGD, removing finished paths at each convergence check."""
     n = stream.shape[1] // epochs[-1]
-    plus = stream[:, :n].max(axis=1) == 1
-    minus = stream[:, :n].min(axis=1) == -1
     ids = np.arange(RUNS)
     out = np.full((RUNS, 2 + len(epochs)), np.inf)
-    # The first n0 signs are shared. Only a stop at a regular 16-step
-    # check with the same support is also a stop on the longer prefix.
+    # The first n0 examples and the regular 16-step checks are shared.
     if previous is not None:
         n0, values = previous
         if n0 < n:
-            both = (stream[:, :n0] != stream[:, :1]).any(axis=1)
-            reuse = both & (values[:, 0] <= n0) & (values[:, 0] % 16 == 0) & (values[:, 1] != 0)
+            reuse = (values[:, 0] <= n0) & (values[:, 0] % 16 == 0) & (values[:, 1] != 0)
             out[reuse] = values[reuse]
             ids = ids[~reuse]
             if not len(ids):
@@ -366,15 +361,14 @@ def dense_epochs(L, h, stream, device, epochs=EPOCHS, previous=None):
     model = LinearNetwork(L, h, RUNS, device, SEED + L * 198987 + h * 15354321)
     if len(ids) < RUNS:
         select_networks(model, ids)
-    signs = torch.as_tensor(stream[ids].T.copy(), device=device)
+    inputs = torch.as_tensor(stream[ids].transpose(1, 0, 2).copy(), device=device)
     x = model.first.new_ones(len(ids), 2, 1)
     failed = torch.zeros(len(ids), device=device, dtype=torch.bool)
     start = checkpoint = 0
     targets = np.array(epochs) * n
     for end in np.union1d(np.arange(16, targets[-1], 16), targets):
         for i in range(start, end):
-            x[:, 1, 0].copy_(signs[i])
-            e = model.step(x)
+            e = model.step(inputs[i].unsqueeze(-1))
             failed.logical_or_(~(e.abs() <= 1e50))
         x[:, 1] = 1
         a = model.residual(x).flatten().square()
@@ -383,7 +377,7 @@ def dense_epochs(L, h, stream, device, epochs=EPOCHS, previous=None):
         a, b, bad = torch.stack([a, b, failed]).cpu().numpy()
         risk = (a + b) / 4
         bad = (bad != 0) | ~np.isfinite(risk) | (risk > 1e100)
-        done = (~plus[ids] | (a < TOL)) & (~minus[ids] | (b < TOL))
+        done = (a < TOL) & (b < TOL)
         stop = bad | done | (end == targets[-1])
         risk[bad] = np.inf
         if end == targets[checkpoint]:
@@ -400,7 +394,7 @@ def dense_epochs(L, h, stream, device, epochs=EPOCHS, previous=None):
             ids = ids[keep]
             select_networks(model, keep)
             take = torch.as_tensor(keep, device=device)
-            signs = signs.index_select(1, take)
+            inputs = inputs.index_select(1, take)
             x = x.index_select(0, take)
             failed = failed.index_select(0, take)
         start = end
