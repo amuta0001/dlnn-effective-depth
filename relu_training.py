@@ -1,4 +1,4 @@
-"""Bias-free ReLU networks with He initialization for 03_relu_sgd.ipynb."""
+"""Bias-free normalized ReLU networks for 03_relu_sgd.ipynb."""
 from math import sqrt
 from time import perf_counter
 
@@ -14,7 +14,7 @@ from sgd_training import (
 
 ANGLES = 512
 EXPERIMENT_DEPTHS = tuple(L for L in DEPTHS if L <= 13)
-HIDDEN_GAIN = sqrt(2.0)
+RELU_GAIN = sqrt(2.0)
 
 
 def directions(count=ANGLES):
@@ -23,28 +23,25 @@ def directions(count=ANGLES):
     return np.stack([np.cos(theta), np.sin(theta)])
 
 
-class ReLUNetwork(LinearNetwork):
-    """Double the variance of weights feeding ReLU. Keep the linear output unchanged."""
+def normalized_relu(x):
+    return x.relu_().mul_(RELU_GAIN)
 
-    def __init__(self, L, h, batch, device, seed):
-        super().__init__(L, h, batch, device, seed)
-        self.first.mul_(HIDDEN_GAIN)
-        self.middle.mul_(HIDDEN_GAIN)
+
+class ReLUNetwork(LinearNetwork):
+    """Use the same Gaussian weights as LinearNetwork and a linear output."""
 
     def step(self, x):
         y, d = self.activations, self.errors
-        torch.bmm(self.first, x, out=y[0])
-        y[0].relu_()
+        normalized_relu(torch.bmm(self.first, x, out=y[0]))
         for i, w in enumerate(self.layers):
-            torch.bmm(w, y[i], out=y[i + 1])
-            y[i + 1].relu_()
+            normalized_relu(torch.bmm(w, y[i], out=y[i + 1]))
         residual = torch.bmm(self.last, y[-1]) - x[:, :1]
 
         torch.bmm(self.last.mT, residual, out=d[-1])
-        d[-1].masked_fill_(y[-1] <= 0, 0)
+        d[-1].masked_fill_(y[-1] <= 0, 0).mul_(RELU_GAIN)
         for i in reversed(range(len(self.layers))):
             torch.bmm(self.layers[i].mT, d[i + 1], out=d[i])
-            d[i].masked_fill_(y[i] <= 0, 0)
+            d[i].masked_fill_(y[i] <= 0, 0).mul_(RELU_GAIN)
 
         self.first.addcmul_(d[0], x.mT, value=-self.rate)
         self.middle.addcmul_(self.delta[1:], self.y[:-1].mT, value=-self.rate)
@@ -52,9 +49,9 @@ class ReLUNetwork(LinearNetwork):
         return residual.flatten()
 
     def residual(self, x):
-        y = torch.bmm(self.first, x).relu_()
+        y = normalized_relu(torch.bmm(self.first, x))
         for w in self.layers:
-            y = torch.bmm(w, y).relu_()
+            y = normalized_relu(torch.bmm(w, y))
         return torch.bmm(self.last, y) - x[:, :1]
 
     def risk(self, count=ANGLES):
@@ -89,7 +86,7 @@ def trials_table(rule, L, n, updates, risk):
         rule=rule, L=L, h=width(L, rule), n=n, rep=np.arange(RUNS),
         updates=updates, status=np.where(np.isfinite(risk), 0, 2), risk_10=risk,
         seed=SEED, lr_scale=LR_SCALE, input_distribution="standard_normal",
-        activation="relu", angles=ANGLES, hidden_init="he",
+        activation="normalized_relu", angles=ANGLES, hidden_init="fan_in",
     ))
 
 
@@ -140,7 +137,7 @@ def predict(weights, x, activations):
             value = 0.
             for j in range(size):
                 value += weights[layer, i, j] * activations[layer, j]
-            activations[layer + 1, i] = max(value, 0.)
+            activations[layer + 1, i] = RELU_GAIN * max(value, 0.)
             active |= value > 0.
         if not active:
             # With no biases and ReLU'(0) = 0, every gradient is zero here.
@@ -167,9 +164,9 @@ def update(weights, activations, delta, scaled_error):
                 # Propagate through the original weight before updating it.
                 delta[layer, j] += weights[layer, i, j] * error
                 weights[layer, i, j] -= error * activations[layer, j]
-        for j in range(size):
-            if activations[layer, j] <= 0.:
-                delta[layer, j] = 0.
+        if layer > 0:
+            for j in range(size):
+                delta[layer, j] = RELU_GAIN * delta[layer, j] if activations[layer, j] > 0. else 0.
 
 
 @njit(parallel=True)
@@ -203,18 +200,11 @@ def train_small(initial, stream, rate, grid):
     return updates, risks
 
 
-def relu_initial(L, h, device):
-    """The packed array stores the linear output in the last layer."""
-    weights = small_initial(L, h, device)
-    weights[:, :-1] *= HIDDEN_GAIN
-    return weights
-
-
 def cpu_trials(depths, sizes, device, workers):
     """Use the same initial weights at every n and parallelize over replicas."""
     set_num_threads(min(workers, config.NUMBA_NUM_THREADS))
     grid = directions().T.copy()
-    initial = {(rule, L): relu_initial(L, width(L, rule), device)
+    initial = {(rule, L): small_initial(L, width(L, rule), device)
                for L in depths for rule in range(4) if not use_dense_batch(rule, L)}
     frames = []
     start = perf_counter()
