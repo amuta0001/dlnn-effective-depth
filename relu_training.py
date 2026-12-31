@@ -1,4 +1,5 @@
 """Bias-free normalized ReLU networks for 03_relu_sgd.ipynb."""
+from itertools import product
 from math import sqrt
 from time import perf_counter
 
@@ -8,12 +9,12 @@ import torch
 from numba import config, njit, prange, set_num_threads
 
 from sgd_training import (
-    DEPTHS, LR_SCALE, RUNS, SEED, SIZES, LinearNetwork,
+    LR_SCALE, RUNS, SEED, SIZES, LinearNetwork,
     check_worker_memory, epoch_stream, learning_rate, small_initial, width,
 )
 
-ANGLES = 512
-EXPERIMENT_DEPTHS = tuple(L for L in DEPTHS if L <= 13)
+from relu_trials import ANGLES, DEPTHS as EXPERIMENT_DEPTHS, checkpoint_path, write_csv
+
 RELU_GAIN = sqrt(2.0)
 
 
@@ -104,24 +105,30 @@ def batch_size(L, h, device):
     return count
 
 
-def dense_trials(architectures, sizes, device):
+def record(frames, checkpoint_dir, rule, L, n, updates, risk):
+    frame = trials_table(rule, L, n, updates, risk)
+    if checkpoint_dir is not None:
+        write_csv(frame, checkpoint_path(checkpoint_dir, rule, L, n))
+    frames.append(frame)
+
+
+def dense_trials(cells, device, checkpoint_dir):
     """Split large models into reproducible batches of independent trials."""
     torch.set_num_threads(1)
     start = perf_counter()
     frames = []
-    for rule, L in architectures:
+    for rule, L, n in sorted(cells):
         h = width(L, rule)
         batch = batch_size(L, h, device)
-        for n in sizes:
-            stream = epoch_stream(n)
-            updates, risk = np.empty(RUNS, dtype=int), np.empty(RUNS)
-            for first in range(0, RUNS, batch):
-                take = slice(first, min(first + batch, RUNS))
-                model = ReLUNetwork(L, h, take.stop - first, device, model_seed(L, h) + first)
-                updates[take], risk[take] = train_batch(model, stream[take])
-                del model
-            frames.append(trials_table(rule, L, n, updates, risk))
-            print(f"{device} L={L} n={n} {perf_counter()-start:.1f} s{check_worker_memory()}", flush=True)
+        stream = epoch_stream(n)
+        updates, risk = np.empty(RUNS, dtype=int), np.empty(RUNS)
+        for first in range(0, RUNS, batch):
+            take = slice(first, min(first + batch, RUNS))
+            model = ReLUNetwork(L, h, take.stop - first, device, model_seed(L, h) + first)
+            updates[take], risk[take] = train_batch(model, stream[take])
+            del model
+        record(frames, checkpoint_dir, rule, L, n, updates, risk)
+        print(f"{device} L={L} n={n} {perf_counter()-start:.1f} s{check_worker_memory()}", flush=True)
     return pd.concat(frames, ignore_index=True)
 
 
@@ -200,49 +207,61 @@ def train_small(initial, stream, rate, grid):
     return updates, risks
 
 
-def cpu_trials(depths, sizes, device, workers):
-    """Use the same initial weights at every n and parallelize over replicas."""
+def cpu_trials(cells, device, workers, checkpoint_dir):
+    """Reuse the initial weights and each training stream across the requested cells."""
     set_num_threads(min(workers, config.NUMBA_NUM_THREADS))
     grid = directions().T.copy()
-    initial = {(rule, L): small_initial(L, width(L, rule), device)
-               for L in depths for rule in range(4) if not use_dense_batch(rule, L)}
+    by_size = {}
+    for rule, L, n in sorted(cells):
+        by_size.setdefault(n, []).append((rule, L))
+    architectures = {(rule, L) for rule, L, n in cells}
+    initial = {(rule, L): small_initial(L, width(L, rule), device) for rule, L in architectures}
     frames = []
     start = perf_counter()
-    for n in sizes:
+    for n in sorted(by_size):
         stream = epoch_stream(n)
-        for (rule, L), weights in initial.items():
+        for rule, L in by_size[n]:
             rate = learning_rate(L, width(L, rule))
-            values = train_small(weights, stream, rate, grid)
-            frames.append(trials_table(rule, L, n, *values))
+            values = train_small(initial[rule, L], stream, rate, grid)
+            record(frames, checkpoint_dir, rule, L, n, *values)
         print(f"CPU n={n} {perf_counter()-start:.1f} s{check_worker_memory()}", flush=True)
     return pd.concat(frames, ignore_index=True)
 
 
-def run_trials(depths=EXPERIMENT_DEPTHS, sizes=SIZES, workers=10):
-    """Run the selected grid. Limit concurrent jobs and model allocations."""
+def run_cells(cells, workers=10, checkpoint_dir=None):
+    """Train only the specified (rule, depth, sample size) cells."""
     from joblib import Parallel, delayed, parallel_config
 
-    depths = tuple(map(int, depths))
-    sizes = tuple(map(int, sizes))
+    cells = sorted(set(cells))
     workers = min(workers, config.NUMBA_NUM_THREADS)
     devices = [f"cuda:{i}" for i in range(min(2, torch.cuda.device_count()))] or ["cpu"]
-    wide = [(rule, L) for L in depths for rule in range(4) if use_dense_batch(rule, L)]
-    jobs = [delayed(cpu_trials)(depths, sizes, devices[0], workers)]
+    small, wide = [], []
+    for rule, L, n in cells:
+        group = wide if use_dense_batch(rule, L) else small
+        group.append((rule, L, n))
+    jobs = []
+    if small:
+        jobs.append(delayed(cpu_trials)(small, devices[0], workers, checkpoint_dir))
 
-    # Distribute architectures by the approximate cost of their matrix products.
+    # Split even a single new depth between GPUs. The evaluation adds a fixed
+    # cost per cell, roughly four training samples at ten epochs.
+    def cost(cell):
+        rule, L, n = cell
+        return (L - 2) * width(L, rule)**2 * (n + 4)
+
     groups = [[] for _ in devices]
     costs = [0] * len(devices)
-
-    def cost(pair):
-        rule, L = pair
-        return L * width(L, rule)**2
-
-    for pair in sorted(wide, key=cost, reverse=True):
+    for cell in sorted(wide, key=cost, reverse=True):
         i = costs.index(min(costs))
-        groups[i].append(pair)
-        costs[i] += cost(pair)
-    jobs.extend(delayed(dense_trials)(sorted(group), sizes, device)
+        groups[i].append(cell)
+        costs[i] += cost(cell)
+    jobs.extend(delayed(dense_trials)(group, device, checkpoint_dir)
                 for group, device in zip(groups, devices) if group)
     with parallel_config(backend="loky", inner_max_num_threads=workers):
         result = Parallel(n_jobs=len(jobs))(jobs)
     return pd.concat(result).sort_values(["rule", "L", "n", "rep"], ignore_index=True)
+
+
+def run_trials(depths=EXPERIMENT_DEPTHS, sizes=SIZES, workers=10):
+    """Train a fresh rectangular grid. Use relu_trials.load_trials to resume."""
+    return run_cells(product(range(4), map(int, depths), map(int, sizes)), workers)
